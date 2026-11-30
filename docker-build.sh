@@ -8,16 +8,18 @@ BUILD_TYPE="${BUILD_TYPE:-qa}"
 FAST_BUILD="${FAST_BUILD:-true}"
 NINJA_TIMEOUT="${NINJA_TIMEOUT:-10h}"
 WORK_DIR="${WORK_DIR:-/tmp/opencode/cobalt-docker-work}"
-OUT_DIR="${OUT_DIR:-/tmp/opencode/docker_apk}"
-CACHE_DIR="${CACHE_DIR:-/tmp/opencode/docker_ccache}"
+OUT_DIR="${OUT_DIR:-/vscode/cobalt-apk}"
+CACHE_DIR="${CACHE_DIR:-/vscode/cobalt-ccache}"
+BUILD_NAME="${BUILD_NAME:-cobalt27-build}"
 
 mkdir -p "$WORK_DIR" "$OUT_DIR" "$CACHE_DIR"
+docker rm -f "$BUILD_NAME" >/dev/null 2>&1 || true
 chmod +x "$(dirname "$0")/docker/build_inside.sh"
 cp "$(dirname "$0")/docker/build_inside.sh" "$WORK_DIR/build_inside.sh"
 
 docker build -t "$IMAGE" "$(dirname "$0")"
 
-docker run --rm --network=host \
+docker run --rm --name "$BUILD_NAME" --network=host \
   -e PLATFORM="$PLATFORM" \
   -e BUILD_TYPE="$BUILD_TYPE" \
   -e FAST_BUILD="$FAST_BUILD" \
