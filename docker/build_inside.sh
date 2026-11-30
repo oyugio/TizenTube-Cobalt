@@ -39,6 +39,11 @@ solutions = [
 target_os = ['android']
 EOF_GCLIENT
 
+# managed: False olduğu için src checkout'unu gclient oluşturmaz; biz hazırlıyoruz.
+if [ ! -d /work/src/.git ]; then
+  git clone --depth=1 --branch "$BRANCH" "https://github.com/${REPO}.git" /work/src
+fi
+
 cd /work
 gclient sync --no-history
 
