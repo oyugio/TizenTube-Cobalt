@@ -2,6 +2,7 @@ FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV DEPOT_TOOLS_UPDATE=0
+ENV DEPOT_TOOLS_BOOTSTRAP_PYTHON3=0
 ENV PATH=/opt/depot_tools:$PATH
 
 RUN dpkg --add-architecture i386 \
