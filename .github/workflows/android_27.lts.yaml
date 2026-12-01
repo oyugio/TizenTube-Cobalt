@@ -123,11 +123,15 @@ jobs:
             echo "====> No cached src found; cloning Cobalt ${COBALT_VERSION}..."
             git clone --depth=1 --branch "${COBALT_VERSION}" \
               https://github.com/youtube/cobalt.git src
+            echo "====> src HEAD: $(git -C src rev-parse HEAD) for ${COBALT_VERSION}"
+            echo "====> Running full gclient sync --no-history..."
+            gclient sync --no-history
           else
             echo "====> Reusing cached src checkout ($(git -C src rev-parse --short HEAD))"
+            echo "====> src HEAD: $(git -C src rev-parse HEAD) for ${COBALT_VERSION}"
+            echo "====> Running gclient sync --nohooks (src already cached)..."
+            gclient sync --no-history --nohooks
           fi
-          echo "====> src HEAD: $(git -C src rev-parse HEAD) for ${COBALT_VERSION}"
-          gclient sync --no-history
 
       - name: Restore TizenTube Branding Assets
         run: |
