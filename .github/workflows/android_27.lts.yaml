@@ -35,6 +35,10 @@ on:
 
 env:
   COBALT_VERSION: '27.lts.20'
+  BRANDING_REPO: 'oyugio/cobalt'
+  BRANDING_REF: '27.lts.20'
+  DEPOT_TOOLS_UPDATE: '0'
+  DEPOT_TOOLS_BOOTSTRAP_PYTHON3: '0'
 
 permissions:
   actions: write
@@ -63,49 +67,54 @@ jobs:
         run: |
           set -euo pipefail
           dpkg --add-architecture i386
-          apt-get update
-          apt-get install -y --no-install-recommends \
+          apt-get update -qq
+          apt-get install -qq -y --no-install-recommends \
             ca-certificates curl git gnupg python3 python3-setuptools python-is-python3 \
             unzip zip wget xz-utils pkg-config build-essential \
             gperf bison flex \
             gcc-multilib g++-multilib \
             libc6:i386 libstdc++6:i386 libgcc-s1:i386 \
             ninja-build openjdk-17-jdk ccache
-          curl -sSL https://github.com/cli/cli/releases/download/v2.63.0/gh_2.63.0_linux_amd64.tar.gz \
+          rm -rf /var/lib/apt/lists/*
+          curl -fsSL --retry 3 https://github.com/cli/cli/releases/download/v2.63.0/gh_2.63.0_linux_amd64.tar.gz \
             | tar -xz -C /usr/local --strip-components=1
-
-      - name: Checkout Source Code (Full History)
-        uses: actions/checkout@v4
-        with:
-          path: src
-          fetch-depth: 0
 
       - name: Configure Git Safe Directory
         run: |
           git config --global --add safe.directory "*"
+          git config --global core.fsync none
+          git config --global core.preloadIndex true
+          git config --global core.untrackedCache true
+          git config --global gc.auto 0
 
       - name: Restore Compiler & Build Cache
         uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cache/ccache
-          key: build-cobalt-27lts20-${{ inputs.platform }}-${{ inputs.build_type }}-iter${{ inputs.run_iteration }}-${{ github.run_id }}
+            depot_tools
+          key: build-cobalt-27lts20-${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-iter${{ inputs.run_iteration }}-${{ github.run_id }}
           restore-keys: |
-            build-cobalt-27lts20-${{ inputs.platform }}-${{ inputs.build_type }}-iter${{ inputs.run_iteration }}-
+            build-cobalt-27lts20-${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-iter${{ inputs.run_iteration }}-
+            build-cobalt-27lts20-${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-
             build-cobalt-27lts20-${{ inputs.platform }}-${{ inputs.build_type }}-
             build-cobalt-27lts20-${{ inputs.platform }}-
 
       - name: Set up Depot Tools & Sync Dependencies
         run: |
           set -euo pipefail
-          git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
+          if [ ! -d "$PWD/depot_tools/.git" ]; then
+            git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
+          else
+            echo "====> Reusing cached depot_tools"
+          fi
           export PATH=$PWD/depot_tools:$PATH
           echo "$PWD/depot_tools" >> $GITHUB_PATH
           cat << 'GCLIENT_EOF' > .gclient
           solutions = [
             {
               "name": "src",
-              "url": "https://github.com/${{ github.repository }}.git",
+              "url": "https://github.com/youtube/cobalt.git",
               "deps_file": "DEPS",
               "managed": False,
               "custom_deps": {},
@@ -113,50 +122,55 @@ jobs:
           ]
           target_os = ['android']
           GCLIENT_EOF
-          gclient sync --no-history
-
-      - name: Switch src to upstream Cobalt 27.lts.20
-        run: |
-          set -euo pipefail
-          cd src
-          git remote remove cobalt-upstream 2>/dev/null || true
-          git remote add cobalt-upstream https://github.com/youtube/cobalt.git
-          if git ls-remote --exit-code --heads cobalt-upstream "${COBALT_VERSION}" >/dev/null 2>&1; then
-            git fetch --no-tags --depth=1 cobalt-upstream \
-              "+refs/heads/${COBALT_VERSION}:refs/remotes/cobalt-upstream/${COBALT_VERSION}"
+          if [ ! -d "$PWD/src/.git" ]; then
+            git clone --depth=1 --no-tags --branch "${COBALT_VERSION}" \
+              https://github.com/youtube/cobalt.git src
           else
-            git fetch --no-tags --depth=1 cobalt-upstream \
-              "+refs/tags/${COBALT_VERSION}:refs/remotes/cobalt-upstream/${COBALT_VERSION}"
+            echo "====> Reusing cached src checkout"
           fi
-          git checkout -f --detach "refs/remotes/cobalt-upstream/${COBALT_VERSION}"
-          echo "====> src checked out at $(git rev-parse HEAD) for ${COBALT_VERSION}"
-          cd ..
-          export PATH=$PWD/depot_tools:$PATH
-          gclient sync --no-history
-          echo "====> Dependencies re-synced against upstream ${COBALT_VERSION} DEPS"
+          echo "====> src checked out at $(git -C src rev-parse HEAD) for ${COBALT_VERSION}"
+          gclient sync --no-history -j 16
 
       - name: Restore TizenTube branding assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           cd src
-          git fetch --no-tags --depth=1 "${{ github.server_url }}/${{ github.repository }}.git" "${{ github.sha }}"
-          RESTORED=0
-          for asset in \
-            cobalt/shell/android/java/res/drawable-xhdpi/app_banner.png \
-            cobalt/shell/android/java/res/mipmap-hdpi/ic_app.png \
-            cobalt/shell/android/java/res/mipmap-mdpi/ic_app.png \
-            cobalt/shell/android/java/res/mipmap-xhdpi/ic_app.png \
-            cobalt/shell/android/java/res/mipmap-xxhdpi/ic_app.png \
+          ASSETS=(
+            cobalt/shell/android/java/res/drawable-xhdpi/app_banner.png
+            cobalt/shell/android/java/res/mipmap-hdpi/ic_app.png
+            cobalt/shell/android/java/res/mipmap-mdpi/ic_app.png
+            cobalt/shell/android/java/res/mipmap-xhdpi/ic_app.png
+            cobalt/shell/android/java/res/mipmap-xxhdpi/ic_app.png
             cobalt/shell/android/java/res/mipmap-xxxhdpi/ic_app.png
-          do
-            if git cat-file -e "FETCH_HEAD:$asset" 2>/dev/null; then
-              git checkout FETCH_HEAD -- "$asset"
-              RESTORED=$((RESTORED + 1))
-            else
-              echo "====> Skipping missing branding asset: $asset"
-            fi
+          )
+          RESULT_DIR="$(mktemp -d)"
+          IDX=0
+          for asset in "${ASSETS[@]}"; do
+            (
+              mkdir -p "$(dirname "$asset")"
+              PRIMARY_URL="${{ github.server_url }}/${{ env.BRANDING_REPO }}/raw/${{ env.BRANDING_REF }}/$asset"
+              FALLBACK_URL="${{ github.server_url }}/${{ github.repository }}/raw/${{ github.sha }}/$asset"
+              if curl -fsSL --retry 3 --retry-delay 1 "$PRIMARY_URL" -o "$asset" || \
+                 gh api -H "Accept: application/vnd.github.raw+json" \
+                   "repos/${{ env.BRANDING_REPO }}/contents/$asset?ref=${{ env.BRANDING_REF }}" > "$asset" 2>/dev/null || \
+                 curl -fsSL --retry 3 --retry-delay 1 "$FALLBACK_URL" -o "$asset" || \
+                 gh api -H "Accept: application/vnd.github.raw+json" \
+                   "repos/${{ github.repository }}/contents/$asset?ref=${{ github.sha }}" > "$asset" 2>/dev/null; then
+                echo 1 > "$RESULT_DIR/$IDX"
+              else
+                echo "====> Skipping missing branding asset: $asset"
+                rm -f "$asset"
+                echo 0 > "$RESULT_DIR/$IDX"
+              fi
+            ) &
+            IDX=$((IDX + 1))
           done
-          echo "====> Restored ${RESTORED} TizenTube branding asset(s) from ${{ github.sha }}"
+          wait
+          RESTORED=$(awk '{s+=$1} END{print s+0}' "$RESULT_DIR"/*)
+          rm -rf "$RESULT_DIR"
+          echo "====> Restored ${RESTORED} TizenTube branding asset(s) (primary: ${{ env.BRANDING_REPO }}@${{ env.BRANDING_REF }})"
 
       - name: Patch Cobalt Shell Resource List
         shell: bash
@@ -211,7 +225,7 @@ jobs:
               path.write_text(text, encoding="utf-8")
               print(f"====> Added {len(missing_locales) + len(missing_branding)} resource(s) to cobalt_shell_java_resources.")
           PY
-          git diff -- cobalt/shell/android/BUILD.gn
+          git diff --stat -- cobalt/shell/android/BUILD.gn
 
       - name: Patch Cobalt CSP Allowlist
         shell: bash
@@ -238,17 +252,6 @@ jobs:
             "dearrow-thumb.ajay.app"
             "cdn.jsdelivr.net"
           )
-          MISSING=0
-          for d in "${DOMAINS[@]}"; do
-            if ! grep -qF "\"$d\"" "$CSP_FILE"; then
-              MISSING=1
-              break
-            fi
-          done
-          if [ "$MISSING" -eq 0 ]; then
-            echo "All CSP allowlist domains already present in $CSP_FILE; skipping."
-            exit 0
-          fi
           python3 - "$CSP_FILE" "${DOMAINS[@]}" <<'PY'
           import sys
           from pathlib import Path
@@ -258,6 +261,7 @@ jobs:
           text = path.read_text(encoding="utf-8")
           missing = [d for d in domains if f'"{d}"' not in text]
           if not missing:
+              print("====> All CSP allowlist domains already present; skipping.")
               sys.exit(0)
 
           if "kAllowList" in text:
@@ -297,7 +301,7 @@ jobs:
                   text = text[: idx + 1] + block + text[idx + 1 :]
           path.write_text(text, encoding="utf-8")
           PY
-          git diff -- "$CSP_FILE" || true
+          git diff --stat -- "$CSP_FILE" || true
 
       - name: Patch Document Load Event Userscript Injection
         shell: bash
@@ -319,7 +323,7 @@ jobs:
             exit 0
           fi
           SCRIPT_URL="https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js"
-          if grep -qF "$SCRIPT_URL" "$DOC_FILE" || grep -qF "tizentube-userscript" "$DOC_FILE"; then
+          if grep -qF -e "$SCRIPT_URL" -e "tizentube-userscript" "$DOC_FILE"; then
             echo "Userscript injection already present in $DOC_FILE; skipping."
             exit 0
           fi
@@ -359,7 +363,7 @@ jobs:
           updated = text[:anchor] + snippet + text[anchor:]
           path.write_text(updated, encoding="utf-8")
           PY
-          git diff -- "$DOC_FILE" || true
+          git diff --stat -- "$DOC_FILE" || true
 
       - name: Patch compiler-rt pragma warning (Clang 21)
         shell: bash
@@ -397,65 +401,80 @@ jobs:
           path.write_text(marker + text, encoding="utf-8")
           PY
           echo "====> Patched $CRT_FILE"
-          git diff -- "$CRT_FILE" || true
+          git diff --stat -- "$CRT_FILE" || true
 
-      - name: Patch AImageReader availability pragma (Clang 21)
+      - name: Patch Clang 21 availability pragmas
         shell: bash
         run: |
           set -euo pipefail
           cd src
-          TARGET_FILE="gpu/command_buffer/service/image_reader_gl_owner.cc"
-          if [ ! -f "$TARGET_FILE" ]; then
-            echo "image_reader_gl_owner.cc not found; skipping."
-            exit 0
-          fi
-          if grep -qF 'TizenTube image_reader pragma workaround' "$TARGET_FILE"; then
-            echo "image_reader pragma workaround already present; skipping."
-            exit 0
-          fi
-          python3 - "$TARGET_FILE" <<'PY'
+          MARKER='TizenTube Clang 21 availability pragma workaround'
+          for TARGET_FILE in \
+            gpu/command_buffer/service/image_reader_gl_owner.cc \
+            media/gpu/android/ndk_audio_encoder.cc \
+            media/gpu/android/ndk_media_codec_wrapper_unittest.cc \
+            media/gpu/android/ndk_video_encode_accelerator.cc \
+            media/gpu/android/ndk_video_encode_accelerator_tests.cc
+          do
+            if [ ! -f "$TARGET_FILE" ]; then
+              echo "$TARGET_FILE not found; skipping."
+              continue
+            fi
+            if grep -qF "$MARKER" "$TARGET_FILE"; then
+              echo "Availability pragma workaround already present in $TARGET_FILE; skipping."
+              continue
+            fi
+            python3 - "$TARGET_FILE" <<'PY'
+          import re
           import sys
           from pathlib import Path
 
           path = Path(sys.argv[1])
           text = path.read_text(encoding="utf-8")
-          push = "#pragma clang attribute push DEFAULT_REQUIRES_ANDROID_API(26)\n"
-          pop = "#pragma clang attribute pop\n"
-          push_count = text.count(push)
-          pop_count = text.count(pop)
-          if push_count == 0:
-              print("No availability pragma found; nothing to patch.")
+          marker = (
+              "// TizenTube Clang 21 availability pragma workaround\n"
+              "// DEFAULT_REQUIRES_ANDROID_API does not expand in #pragma clang\n"
+              "// attribute push with Clang 21. Removing the pair leaves only\n"
+              "// non-fatal -Wunguarded-availability warnings in fast builds.\n"
+          )
+          push_re = re.compile(
+              r"^[ \t]*#pragma clang attribute push DEFAULT_REQUIRES_ANDROID_API"
+              r"\([^\n]*?(?:\n[ \t]+[^\n]*)?\)[ \t]*\r?\n",
+              re.MULTILINE,
+          )
+          pop_re = re.compile(r"^[ \t]*#pragma clang attribute pop[ \t]*\r?\n", re.MULTILINE)
+          pushes = push_re.findall(text)
+          pops = pop_re.findall(text)
+          if not pushes:
+              print(f"No availability pragma found in {path}; nothing to patch.")
               sys.exit(0)
-          if push_count != 1 or pop_count != 1:
+          if len(pushes) != 1 or len(pops) != 1:
               sys.exit(
                   f"ERROR: unexpected pragma counts in {path}: "
-                  f"push={push_count} pop={pop_count}"
+                  f"push={len(pushes)} pop={len(pops)}"
               )
-          marker = (
-              "// TizenTube image_reader pragma workaround\n"
-              "// This availability pragma fails to expand under some Clang 21\n"
-              "// toolchain builds; the resulting -Wunguarded-availability warnings\n"
-              "// are non-fatal because fast builds disable -Werror.\n"
-          )
-          text = text.replace(push, marker)
-          text = text.replace(pop, "")
+          text = push_re.sub(marker, text, count=1)
+          text = pop_re.sub("", text, count=1)
           path.write_text(text, encoding="utf-8")
           PY
-          echo "====> Removed AImageReader availability pragmas"
-          git diff -- "$TARGET_FILE" || true
+            echo "====> Removed availability pragmas in $TARGET_FILE"
+            git diff --stat -- "$TARGET_FILE" || true
+          done
 
       - name: Generate Android Debug Keystore
         run: |
           set -euo pipefail
           OUT_DIR="out/${{ inputs.platform }}_${{ inputs.build_type }}"
           mkdir -p ~/.android
-          keytool -genkey -v -keystore ~/.android/debug.keystore \
-            -storepass android -alias androiddebugkey -keypass android \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "C=US, O=Android, CN=Android Debug"
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkey -keystore ~/.android/debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "C=US, O=Android, CN=Android Debug"
+          fi
           for d in "$HOME" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.." "$GITHUB_WORKSPACE/../.." "$GITHUB_WORKSPACE/src" "$GITHUB_WORKSPACE/src/out" "$GITHUB_WORKSPACE/src/$OUT_DIR"; do
             mkdir -p "$d/.android" 2>/dev/null || true
-            cp ~/.android/debug.keystore "$d/.android/debug.keystore" 2>/dev/null || true
+            cp -n ~/.android/debug.keystore "$d/.android/debug.keystore" 2>/dev/null || true
           done
 
       - name: Generate GN Build Files & Compile Cobalt APK
@@ -465,41 +484,140 @@ jobs:
           cd src
           OUT_DIR="out/${{ inputs.platform }}_${{ inputs.build_type }}"
           export CCACHE_DIR=~/.cache/ccache
-          export CCACHE_MAXSIZE=9G
+          export CCACHE_MAXSIZE=6G
           export CCACHE_COMPRESS=true
           export CCACHE_COMPRESSLEVEL=1
-          export CCACHE_COMPILERCHECK=content
           export CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,file_macro
           export CCACHE_BASEDIR=$PWD
           export CCACHE_NOHASHDIR=true
-          export CCACHE_NOCPP2=true
-          ccache -M 9G
+          export CCACHE_DIRECT=true
+          export CCACHE_DEPEND=true
+          ccache -M 6G
           ccache -s
           echo "====> Generating GN build configuration for Cobalt ${COBALT_VERSION}..."
           python3 cobalt/build/gn.py -p ${{ inputs.platform }} -c ${{ inputs.build_type }} --no-rbe
-          if [ "${{ inputs.fast_build }}" = "true" ]; then
-            echo "====> Fast build enabled: symbol_level = 0, blink_symbol_level = 0, use_thin_lto = false, treat_warnings_as_errors = false"
-            sed -i -E 's/symbol_level = [0-9]+/symbol_level = 0/g' ${OUT_DIR}/args.gn
-            grep -q 'blink_symbol_level' ${OUT_DIR}/args.gn && \
-              sed -i -E 's/blink_symbol_level = [0-9]+/blink_symbol_level = 0/g' ${OUT_DIR}/args.gn || \
-              echo 'blink_symbol_level = 0' >> ${OUT_DIR}/args.gn
-            grep -q 'use_thin_lto' ${OUT_DIR}/args.gn && \
-              sed -i -E 's/use_thin_lto = (true|false)/use_thin_lto = false/g' ${OUT_DIR}/args.gn || \
-              echo 'use_thin_lto = false' >> ${OUT_DIR}/args.gn
-            grep -q 'treat_warnings_as_errors' ${OUT_DIR}/args.gn && \
-              sed -i -E 's/treat_warnings_as_errors = (true|false)/treat_warnings_as_errors = false/g' ${OUT_DIR}/args.gn || \
-              echo 'treat_warnings_as_errors = false' >> ${OUT_DIR}/args.gn
-          fi
-          sed -i '/cc_wrapper/d' ${OUT_DIR}/args.gn
-          echo 'cc_wrapper = "ccache"' >> ${OUT_DIR}/args.gn
+          python3 - "${OUT_DIR}" "${{ inputs.fast_build }}" <<'PY'
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1])
+          fast_build = sys.argv[2] == "true"
+          args_path = out_dir / "args.gn"
+
+          declared = set()
+          proc = subprocess.run(
+              ["gn", "args", str(out_dir), "--list", "--short"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if proc.returncode == 0:
+              for line in proc.stdout.splitlines():
+                  m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+                  if m:
+                      declared.add(m.group(1))
+
+          mem_kb = 0
+          meminfo = Path("/proc/meminfo")
+          if meminfo.exists():
+              for line in meminfo.read_text(encoding="utf-8").splitlines():
+                  if line.startswith("MemTotal:"):
+                      parts = line.split()
+                      if len(parts) >= 2 and parts[1].isdigit():
+                          mem_kb = int(parts[1])
+                      break
+
+          desired = {"cc_wrapper": '"ccache"'}
+          if not declared or "concurrent_links" in declared:
+              desired["concurrent_links"] = "1" if mem_kb and mem_kb < 12 * 1024 * 1024 else "2"
+
+          if fast_build:
+              fast_candidates = {
+                  "symbol_level": "0",
+                  "blink_symbol_level": "0",
+                  "v8_symbol_level": "0",
+                  "use_thin_lto": "false",
+                  "is_cfi": "false",
+                  "use_cfi_icall": "false",
+                  "chrome_pgo_phase": "0",
+                  "use_debug_fission": "false",
+                  "treat_warnings_as_errors": "false",
+                  "fatal_linker_warnings": "false",
+              }
+              core_fallback = {
+                  "symbol_level",
+                  "blink_symbol_level",
+                  "use_thin_lto",
+                  "treat_warnings_as_errors",
+              }
+              for key, val in fast_candidates.items():
+                  if (declared and key in declared) or (not declared and key in core_fallback):
+                      desired[key] = val
+
+          lines = args_path.read_text(encoding="utf-8").splitlines(keepends=True) if args_path.exists() else []
+          seen = set()
+          out_lines = []
+          key_re = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=")
+          for line in lines:
+              m = key_re.match(line)
+              if m and m.group(1) in desired:
+                  key = m.group(1)
+                  if key not in seen:
+                      out_lines.append(f"{key} = {desired[key]}\n")
+                      seen.add(key)
+              else:
+                  out_lines.append(line)
+          for key, val in desired.items():
+              if key not in seen:
+                  out_lines.append(f"{key} = {val}\n")
+          args_path.write_text("".join(out_lines), encoding="utf-8")
+          PY
           echo "====> Re-running gn gen with optimizations..."
           gn gen ${OUT_DIR}
+          if [ "${{ inputs.fast_build }}" = "true" ] && [ -f "${OUT_DIR}/toolchain.ninja" ]; then
+            echo "====> Suppressing C/C++ compiler warnings via -w in ${OUT_DIR}/toolchain.ninja..."
+            python3 - "${OUT_DIR}/toolchain.ninja" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8")
+          text = re.sub(r"\$\{cflags_c\}(?!\s+-w\b)", "${cflags_c} -w", text)
+          text = re.sub(r"\$\{cflags_cc\}(?!\s+-w\b)", "${cflags_cc} -w", text)
+          path.write_text(text, encoding="utf-8")
+          PY
+          fi
+          CLANG_BIN="third_party/llvm-build/Release+Asserts/bin/clang"
+          if [ -x "$CLANG_BIN" ] && [ -f "${OUT_DIR}/toolchain.ninja" ] && \
+             ! grep -E '^[[:space:]]*command = ' "${OUT_DIR}/toolchain.ninja" | grep -E '\$\{cflags_(c|cc)\}' | grep -qv 'llvm-build/Release+Asserts/bin/clang'; then
+            CLANG_HASH="$(sha256sum "$(readlink -f "$CLANG_BIN")" | awk '{print $1}')"
+            export CCACHE_COMPILERCHECK="string:${CLANG_HASH}"
+            echo "====> Using pre-hashed clang compiler check (${CLANG_HASH:0:12}...)"
+          else
+            export CCACHE_COMPILERCHECK="%compiler% --version"
+            echo "====> Using version-based compiler check"
+          fi
           echo "====> Active args.gn configuration:"
           cat ${OUT_DIR}/args.gn
           NPROC=$(nproc)
-          echo "====> Compiling cobalt_apk with Ninja using ${NPROC} workers (5.25h safety window)..."
+          : "${START_TIME:=$(date +%s)}"
+          NOW=$(date +%s)
+          ELAPSED=$((NOW - START_TIME))
+          # Reserve 25m (1500s) before the 360m job timeout for cache save, upload, and auto-resume
+          NINJA_WINDOW=$((21600 - ELAPSED - 1500))
+          if [ "$NINJA_WINDOW" -lt 60 ]; then
+            echo "::error::Insufficient time remaining (${NINJA_WINDOW}s) before job timeout."
+            exit 1
+          fi
+          if [ "$NINJA_WINDOW" -gt 19800 ]; then
+            NINJA_WINDOW=19800
+          fi
+          echo "====> Compiling cobalt_apk with Ninja using ${NPROC} workers (${NINJA_WINDOW}s budget)..."
           set +e
-          timeout 5.25h ninja -C ${OUT_DIR} -j ${NPROC} cobalt_apk
+          timeout -k 15s "${NINJA_WINDOW}" ninja -C ${OUT_DIR} -j ${NPROC} cobalt_apk
           NINJA_EXIT=$?
           set -e
           echo "NINJA_EXIT_CODE=${NINJA_EXIT}" >> $GITHUB_ENV
@@ -508,7 +626,7 @@ jobs:
           if [ ${NINJA_EXIT} -eq 0 ]; then
             echo "====> cobalt_apk build completed successfully!"
           elif [ ${NINJA_EXIT} -eq 124 ]; then
-            echo "====> 5.25h safety timeout reached. Compiler cache saved for continuation run."
+            echo "====> Safety timeout (${NINJA_WINDOW}s) reached. Compiler cache saved for continuation run."
           else
             echo "====> Compilation error occurred (exit code: ${NINJA_EXIT})."
             exit ${NINJA_EXIT}
@@ -517,8 +635,8 @@ jobs:
       - name: Cleanup Compiler Processes
         if: always()
         run: |
-          killall -9 ninja clang clang++ python3 2>/dev/null || true
-          sleep 5
+          pkill -9 -x 'ninja|clang|clang\+\+' 2>/dev/null || killall -9 ninja clang clang++ 2>/dev/null || true
+          sleep 1
 
       - name: Save Compiler & Build Cache
         uses: actions/cache/save@v4
@@ -526,18 +644,24 @@ jobs:
         with:
           path: |
             ~/.cache/ccache
-          key: build-cobalt-27lts20-${{ inputs.platform }}-${{ inputs.build_type }}-iter${{ inputs.run_iteration }}-${{ github.run_id }}
+            depot_tools
+          key: build-cobalt-27lts20-${{ inputs.platform }}-${{ inputs.build_type }}-fast${{ inputs.fast_build }}-iter${{ inputs.run_iteration }}-${{ github.run_id }}
 
       - name: Inspect generated APKs
         if: always()
         run: |
           OUT_DIR="src/out/${{ inputs.platform }}_${{ inputs.build_type }}"
           echo "Searching for APK files in: ${OUT_DIR}"
-          find "$OUT_DIR" -type f -name '*.apk' -print 2>/dev/null || true
-          APK_COUNT=$(find "$OUT_DIR" -type f -name '*.apk' 2>/dev/null | wc -l)
+          APK_LIST="$(mktemp)"
+          find "$OUT_DIR" -type f -name '*.apk' -print > "$APK_LIST" 2>/dev/null || true
+          cat "$APK_LIST"
+          APK_COUNT=$(wc -l < "$APK_LIST")
+          APK_FILE=$(grep -m1 '/Cobalt\.apk$' "$APK_LIST" || grep -m1 . "$APK_LIST" || true)
+          rm -f "$APK_LIST"
           echo "Found ${APK_COUNT} APK(s)"
           if [ "$APK_COUNT" -gt 0 ]; then
             echo "HAS_APK=true" >> $GITHUB_ENV
+            echo "APK_FILE=$APK_FILE" >> $GITHUB_ENV
           else
             echo "HAS_APK=false" >> $GITHUB_ENV
           fi
@@ -555,11 +679,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          OUT_DIR="src/out/${{ inputs.platform }}_${{ inputs.build_type }}"
-          APK_FILE=$(find "$OUT_DIR" -type f -name 'Cobalt.apk' | head -n 1)
-          if [ -z "$APK_FILE" ]; then
-            APK_FILE=$(find "$OUT_DIR" -type f -name '*.apk' | head -n 1)
-          fi
+          APK_FILE="${{ env.APK_FILE }}"
           if [ -n "$APK_FILE" ]; then
             echo "====> Using APK: $APK_FILE"
             TAG_NAME="${{ env.COBALT_VERSION }}-${{ inputs.build_type }}"
@@ -584,8 +704,7 @@ jobs:
           END_TIME=$(date +%s)
           DURATION=$((END_TIME - START_TIME))
           echo "Total elapsed time: ${DURATION}s"
-          APK_COUNT=$(find src/out/${{ inputs.platform }}_${{ inputs.build_type }} -name "*.apk" 2>/dev/null | wc -l)
-          if [ ${APK_COUNT} -gt 0 ]; then
+          if [ "${HAS_APK:-false}" = "true" ]; then
             echo "====> SUCCESS: APK was created! No continuation needed."
             exit 0
           fi
@@ -598,7 +717,7 @@ jobs:
           fi
           if [ "${NINJA_EXIT_CODE:-}" = "124" ]; then
             echo "====> Ninja safety timeout reached. Re-triggering next run with warm compiler cache (iteration ${NEXT_ITERATION})..."
-            gh workflow run "${{ github.workflow }}" \
+            gh workflow run android_27.lts.yaml \
               --repo "${{ github.repository }}" \
               -f platform="${{ inputs.platform }}" \
               -f build_type="${{ inputs.build_type }}" \

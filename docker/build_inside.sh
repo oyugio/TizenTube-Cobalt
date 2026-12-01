@@ -14,6 +14,10 @@ export DEPOT_TOOLS_UPDATE=0
 export DEPOT_TOOLS_BOOTSTRAP_PYTHON3=0
 
 git config --global --add safe.directory '*'
+git config --global core.fsync none
+git config --global core.preloadIndex true
+git config --global core.untrackedCache true
+git config --global gc.auto 0
 
 # 1. Fork kaynağı (branding asset'leri buradan alınacak)
 mkdir -p /work/cobalt
@@ -30,7 +34,7 @@ cat > /work/.gclient <<EOF_GCLIENT
 solutions = [
   {
     "name": "src",
-    "url": "https://github.com/${REPO}.git",
+    "url": "https://github.com/youtube/cobalt.git",
     "deps_file": "DEPS",
     "managed": False,
     "custom_deps": {},
@@ -43,46 +47,40 @@ EOF_GCLIENT
 # gclient boş bir .git bırakabiliyor; HEAD doğrulayıp gerekiyorsa sıfırdan klonlayalım.
 if ! git -C /work/src rev-parse --verify HEAD >/dev/null 2>&1; then
   rm -rf /work/src
-  git clone --depth=1 --branch "$BRANCH" "https://github.com/${REPO}.git" /work/src
+  git clone --depth=1 --no-tags --branch "$COBALT_VERSION" https://github.com/youtube/cobalt.git /work/src
 fi
 
 cd /work
-gclient sync --no-history
-
-# 3. src'i upstream 27.lts.20 tag'ine sabitle
-cd /work/src
-git remote remove cobalt-upstream 2>/dev/null || true
-git remote add cobalt-upstream https://github.com/youtube/cobalt.git
-if git ls-remote --exit-code --heads cobalt-upstream "${COBALT_VERSION}" >/dev/null 2>&1; then
-  git fetch --no-tags --depth=1 cobalt-upstream \
-    "+refs/heads/${COBALT_VERSION}:refs/remotes/cobalt-upstream/${COBALT_VERSION}"
-else
-  git fetch --no-tags --depth=1 cobalt-upstream \
-    "+refs/tags/${COBALT_VERSION}:refs/remotes/cobalt-upstream/${COBALT_VERSION}"
-fi
-git checkout -f --detach "refs/remotes/cobalt-upstream/${COBALT_VERSION}"
-cd /work
-gclient sync --no-history
+gclient sync --no-history -j 16
 cd /work/src
 
-# 4. TizenTube branding asset'leri
-git fetch --no-tags --depth=1 "https://github.com/${REPO}.git" "$FORK_SHA"
-RESTORED=0
-for asset in \
-  cobalt/shell/android/java/res/drawable-xhdpi/app_banner.png \
-  cobalt/shell/android/java/res/mipmap-hdpi/ic_app.png \
-  cobalt/shell/android/java/res/mipmap-mdpi/ic_app.png \
-  cobalt/shell/android/java/res/mipmap-xhdpi/ic_app.png \
-  cobalt/shell/android/java/res/mipmap-xxhdpi/ic_app.png \
+# 4. TizenTube branding asset'leri (paralel)
+ASSETS=(
+  cobalt/shell/android/java/res/drawable-xhdpi/app_banner.png
+  cobalt/shell/android/java/res/mipmap-hdpi/ic_app.png
+  cobalt/shell/android/java/res/mipmap-mdpi/ic_app.png
+  cobalt/shell/android/java/res/mipmap-xhdpi/ic_app.png
+  cobalt/shell/android/java/res/mipmap-xxhdpi/ic_app.png
   cobalt/shell/android/java/res/mipmap-xxxhdpi/ic_app.png
-do
-  if git cat-file -e "FETCH_HEAD:$asset" 2>/dev/null; then
-    git checkout FETCH_HEAD -- "$asset"
-    RESTORED=$((RESTORED + 1))
-  else
-    echo "====> Skipping missing branding asset: $asset"
-  fi
+)
+RESULT_DIR="$(mktemp -d)"
+IDX=0
+for asset in "${ASSETS[@]}"; do
+  (
+    if git -C /work/cobalt cat-file -e "$FORK_SHA:$asset" 2>/dev/null; then
+      mkdir -p "$(dirname "$asset")"
+      git -C /work/cobalt show "$FORK_SHA:$asset" > "$asset"
+      echo 1 > "$RESULT_DIR/$IDX"
+    else
+      echo "====> Skipping missing branding asset: $asset"
+      echo 0 > "$RESULT_DIR/$IDX"
+    fi
+  ) &
+  IDX=$((IDX + 1))
 done
+wait
+RESTORED=$(awk '{s+=$1} END{print s+0}' "$RESULT_DIR"/*)
+rm -rf "$RESULT_DIR"
 echo "====> Restored ${RESTORED} branding asset(s)"
 
 # 5. BUILD.gn resource list
@@ -152,12 +150,7 @@ if [ -n "$CSP_FILE" ]; then
     dearrow-thumb.ajay.app
     cdn.jsdelivr.net
   )
-  MISSING=0
-  for d in "${DOMAINS[@]}"; do
-    if ! grep -qF "\"$d\"" "$CSP_FILE"; then MISSING=1; break; fi
-  done
-  if [ "$MISSING" -ne 0 ]; then
-    python3 - "$CSP_FILE" "${DOMAINS[@]}" <<'PY'
+  python3 - "$CSP_FILE" "${DOMAINS[@]}" <<'PY'
 import sys
 from pathlib import Path
 
@@ -166,6 +159,7 @@ domains = sys.argv[2:]
 text = path.read_text(encoding="utf-8")
 missing = [d for d in domains if f'"{d}"' not in text]
 if not missing:
+    print("====> CSP allowlist already present; skipping")
     sys.exit(0)
 if "kAllowList" in text:
     out, inserted = [], False
@@ -198,10 +192,7 @@ elif "AllowFromSource(" in text:
         text = text[: idx + 1] + block + text[idx + 1 :]
 path.write_text(text, encoding="utf-8")
 PY
-    echo "====> CSP allowlist patched in $CSP_FILE"
-  else
-    echo "====> CSP allowlist already present"
-  fi
+  echo "====> CSP allowlist check complete in $CSP_FILE"
 else
   echo "====> CSP target file not found; skipping"
 fi
@@ -215,7 +206,7 @@ do
   if [ -f "$candidate" ]; then DOC_FILE="$candidate"; break; fi
 done
 SCRIPT_URL="https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js"
-if [ -n "$DOC_FILE" ] && ! grep -qF "$SCRIPT_URL" "$DOC_FILE" && ! grep -qF "tizentube-userscript" "$DOC_FILE"; then
+if [ -n "$DOC_FILE" ] && ! grep -qF -e "$SCRIPT_URL" -e "tizentube-userscript" "$DOC_FILE"; then
   python3 - "$DOC_FILE" "$SCRIPT_URL" <<'PY'
 import sys
 from pathlib import Path
@@ -284,53 +275,70 @@ PY
   echo "====> Patched $CRT_FILE"
 fi
 
-# 7c. Clang 21 AImageReader availability pragma workaround
-IMAGE_READER_FILE="gpu/command_buffer/service/image_reader_gl_owner.cc"
-if [ ! -f "$IMAGE_READER_FILE" ]; then
-  echo "====> image_reader_gl_owner.cc not found; skipping pragma workaround"
-elif grep -qF 'TizenTube image_reader pragma workaround' "$IMAGE_READER_FILE"; then
-  echo "====> image_reader pragma workaround already present; skipping"
-else
-  python3 - "$IMAGE_READER_FILE" <<'PY'
+# 7c. Clang 21 availability pragma workaround
+MARKER='TizenTube Clang 21 availability pragma workaround'
+for TARGET_FILE in \
+  gpu/command_buffer/service/image_reader_gl_owner.cc \
+  media/gpu/android/ndk_audio_encoder.cc \
+  media/gpu/android/ndk_media_codec_wrapper_unittest.cc \
+  media/gpu/android/ndk_video_encode_accelerator.cc \
+  media/gpu/android/ndk_video_encode_accelerator_tests.cc
+do
+  if [ ! -f "$TARGET_FILE" ]; then
+    echo "====> $TARGET_FILE not found; skipping pragma workaround"
+    continue
+  fi
+  if grep -qF "$MARKER" "$TARGET_FILE"; then
+    echo "====> availability pragma workaround already present in $TARGET_FILE; skipping"
+    continue
+  fi
+  python3 - "$TARGET_FILE" <<'PY'
+import re
 import sys
 from pathlib import Path
 
 path = Path(sys.argv[1])
 text = path.read_text(encoding="utf-8")
-push = "#pragma clang attribute push DEFAULT_REQUIRES_ANDROID_API(26)\n"
-pop = "#pragma clang attribute pop\n"
-push_count = text.count(push)
-pop_count = text.count(pop)
-if push_count == 0:
-    print("No availability pragma found; nothing to patch.")
+marker = (
+    "// TizenTube Clang 21 availability pragma workaround\n"
+    "// DEFAULT_REQUIRES_ANDROID_API does not expand in #pragma clang\n"
+    "// attribute push with Clang 21. Removing the pair leaves only\n"
+    "// non-fatal -Wunguarded-availability warnings in fast builds.\n"
+)
+push_re = re.compile(
+    r"^[ \t]*#pragma clang attribute push DEFAULT_REQUIRES_ANDROID_API"
+    r"\([^\n]*?(?:\n[ \t]+[^\n]*)?\)[ \t]*\r?\n",
+    re.MULTILINE,
+)
+pop_re = re.compile(r"^[ \t]*#pragma clang attribute pop[ \t]*\r?\n", re.MULTILINE)
+pushes = push_re.findall(text)
+pops = pop_re.findall(text)
+if not pushes:
+    print(f"No availability pragma found in {path}; nothing to patch.")
     sys.exit(0)
-if push_count != 1 or pop_count != 1:
+if len(pushes) != 1 or len(pops) != 1:
     sys.exit(
         f"ERROR: unexpected pragma counts in {path}: "
-        f"push={push_count} pop={pop_count}"
+        f"push={len(pushes)} pop={len(pops)}"
     )
-marker = (
-    "// TizenTube image_reader pragma workaround\n"
-    "// This availability pragma fails to expand under some Clang 21\n"
-    "// toolchain builds; the resulting -Wunguarded-availability warnings\n"
-    "// are non-fatal because fast builds disable -Werror.\n"
-)
-text = text.replace(push, marker)
-text = text.replace(pop, "")
+text = push_re.sub(marker, text, count=1)
+text = pop_re.sub("", text, count=1)
 path.write_text(text, encoding="utf-8")
 PY
-  echo "====> Removed AImageReader availability pragmas"
-fi
+  echo "====> Removed availability pragmas in $TARGET_FILE"
+done
 
 # 8. Keystore
 mkdir -p ~/.android
-keytool -genkey -v -keystore ~/.android/debug.keystore \
-  -storepass android -alias androiddebugkey -keypass android \
-  -keyalg RSA -keysize 2048 -validity 10000 \
-  -dname "C=US, O=Android, CN=Android Debug" >/dev/null 2>&1 || true
+if [ ! -f ~/.android/debug.keystore ]; then
+  keytool -genkey -keystore ~/.android/debug.keystore \
+    -storepass android -alias androiddebugkey -keypass android \
+    -keyalg RSA -keysize 2048 -validity 10000 \
+    -dname "C=US, O=Android, CN=Android Debug" >/dev/null 2>&1 || true
+fi
 for d in "$HOME" /work /work/src /work/src/out "/work/src/${OUT_DIR}"; do
   mkdir -p "$d/.android" 2>/dev/null || true
-  cp ~/.android/debug.keystore "$d/.android/debug.keystore" 2>/dev/null || true
+  cp -n ~/.android/debug.keystore "$d/.android/debug.keystore" 2>/dev/null || true
 done
 
 # 9. GN + Ninja
@@ -338,34 +346,122 @@ export CCACHE_DIR=/ccache
 export CCACHE_MAXSIZE=10G
 export CCACHE_COMPRESS=true
 export CCACHE_COMPRESSLEVEL=1
-export CCACHE_COMPILERCHECK=content
 export CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,file_macro
 export CCACHE_BASEDIR=/work/src
 export CCACHE_NOHASHDIR=true
-export CCACHE_NOCPP2=true
+export CCACHE_DIRECT=true
+export CCACHE_DEPEND=true
 ccache -M 10G
 ccache -s
 
 python3 cobalt/build/gn.py -p "$PLATFORM" -c "$BUILD_TYPE" --no-rbe
-if [ "$FAST_BUILD" = "true" ]; then
-  sed -i -E 's/symbol_level = [0-9]+/symbol_level = 0/g' "${OUT_DIR}/args.gn"
-  grep -q 'blink_symbol_level' "${OUT_DIR}/args.gn" && \
-    sed -i -E 's/blink_symbol_level = [0-9]+/blink_symbol_level = 0/g' "${OUT_DIR}/args.gn" || \
-    echo 'blink_symbol_level = 0' >> "${OUT_DIR}/args.gn"
-  grep -q 'use_thin_lto' "${OUT_DIR}/args.gn" && \
-    sed -i -E 's/use_thin_lto = (true|false)/use_thin_lto = false/g' "${OUT_DIR}/args.gn" || \
-    echo 'use_thin_lto = false' >> "${OUT_DIR}/args.gn"
-  grep -q 'treat_warnings_as_errors' "${OUT_DIR}/args.gn" && \
-    sed -i -E 's/treat_warnings_as_errors = (true|false)/treat_warnings_as_errors = false/g' "${OUT_DIR}/args.gn" || \
-    echo 'treat_warnings_as_errors = false' >> "${OUT_DIR}/args.gn"
-fi
-sed -i '/cc_wrapper/d' "${OUT_DIR}/args.gn"
-echo 'cc_wrapper = "ccache"' >> "${OUT_DIR}/args.gn"
+python3 - "$OUT_DIR" "$FAST_BUILD" <<'PY'
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+out_dir = Path(sys.argv[1])
+fast_build = sys.argv[2] == "true"
+args_path = out_dir / "args.gn"
+
+declared = set()
+proc = subprocess.run(
+    ["gn", "args", str(out_dir), "--list", "--short"],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+if proc.returncode == 0:
+    for line in proc.stdout.splitlines():
+        m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+        if m:
+            declared.add(m.group(1))
+
+mem_kb = 0
+meminfo = Path("/proc/meminfo")
+if meminfo.exists():
+    for line in meminfo.read_text(encoding="utf-8").splitlines():
+        if line.startswith("MemTotal:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                mem_kb = int(parts[1])
+            break
+
+desired = {"cc_wrapper": '"ccache"'}
+if not declared or "concurrent_links" in declared:
+    desired["concurrent_links"] = "1" if mem_kb and mem_kb < 12 * 1024 * 1024 else "2"
+
+if fast_build:
+    fast_candidates = {
+        "symbol_level": "0",
+        "blink_symbol_level": "0",
+        "v8_symbol_level": "0",
+        "use_thin_lto": "false",
+        "is_cfi": "false",
+        "use_cfi_icall": "false",
+        "chrome_pgo_phase": "0",
+        "use_debug_fission": "false",
+        "treat_warnings_as_errors": "false",
+        "fatal_linker_warnings": "false",
+    }
+    core_fallback = {
+        "symbol_level",
+        "blink_symbol_level",
+        "use_thin_lto",
+        "treat_warnings_as_errors",
+    }
+    for key, val in fast_candidates.items():
+        if (declared and key in declared) or (not declared and key in core_fallback):
+            desired[key] = val
+
+lines = args_path.read_text(encoding="utf-8").splitlines(keepends=True) if args_path.exists() else []
+seen = set()
+out_lines = []
+key_re = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=")
+for line in lines:
+    m = key_re.match(line)
+    if m and m.group(1) in desired:
+        key = m.group(1)
+        if key not in seen:
+            out_lines.append(f"{key} = {desired[key]}\n")
+            seen.add(key)
+    else:
+        out_lines.append(line)
+for key, val in desired.items():
+    if key not in seen:
+        out_lines.append(f"{key} = {val}\n")
+args_path.write_text("".join(out_lines), encoding="utf-8")
+PY
 gn gen "$OUT_DIR"
+if [ "$FAST_BUILD" = "true" ] && [ -f "${OUT_DIR}/toolchain.ninja" ]; then
+  echo "====> Suppressing C/C++ compiler warnings via -w in ${OUT_DIR}/toolchain.ninja..."
+  python3 - "${OUT_DIR}/toolchain.ninja" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+text = re.sub(r"\$\{cflags_c\}(?!\s+-w\b)", "${cflags_c} -w", text)
+text = re.sub(r"\$\{cflags_cc\}(?!\s+-w\b)", "${cflags_cc} -w", text)
+path.write_text(text, encoding="utf-8")
+PY
+fi
+CLANG_BIN="third_party/llvm-build/Release+Asserts/bin/clang"
+if [ -x "$CLANG_BIN" ] && [ -f "${OUT_DIR}/toolchain.ninja" ] && \
+   ! grep -E '^[[:space:]]*command = ' "${OUT_DIR}/toolchain.ninja" | grep -E '\$\{cflags_(c|cc)\}' | grep -qv 'llvm-build/Release+Asserts/bin/clang'; then
+  CLANG_HASH="$(sha256sum "$(readlink -f "$CLANG_BIN")" | awk '{print $1}')"
+  export CCACHE_COMPILERCHECK="string:${CLANG_HASH}"
+  echo "====> Using pre-hashed clang compiler check (${CLANG_HASH:0:12}...)"
+else
+  export CCACHE_COMPILERCHECK="%compiler% --version"
+  echo "====> Using version-based compiler check"
+fi
 cat "${OUT_DIR}/args.gn"
 
 set +e
-timeout "$NINJA_TIMEOUT" ninja -C "$OUT_DIR" -j "$(nproc)" cobalt_apk
+timeout -k 15s "$NINJA_TIMEOUT" ninja -C "$OUT_DIR" -j "$(nproc)" cobalt_apk
 NINJA_EXIT=$?
 set -e
 ccache -s
