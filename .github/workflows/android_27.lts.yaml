@@ -90,6 +90,7 @@ jobs:
           path: |
             ~/.cache/ccache
             depot_tools
+            src
           key: build-cobalt-27lts20-${{ inputs.platform }}-${{ inputs.build_type }}-iter${{ inputs.run_iteration }}-${{ github.run_id }}
           restore-keys: |
             build-cobalt-27lts20-${{ inputs.platform }}-${{ inputs.build_type }}-iter${{ inputs.run_iteration }}-
@@ -119,12 +120,13 @@ jobs:
           target_os = ['android']
           GCLIENT_EOF
           if [ ! -d "$PWD/src/.git" ]; then
+            echo "====> No cached src found; cloning Cobalt ${COBALT_VERSION}..."
             git clone --depth=1 --branch "${COBALT_VERSION}" \
               https://github.com/youtube/cobalt.git src
           else
-            echo "====> Reusing cached src checkout"
+            echo "====> Reusing cached src checkout ($(git -C src rev-parse --short HEAD))"
           fi
-          echo "====> src checked out at $(git -C src rev-parse HEAD) for ${COBALT_VERSION}"
+          echo "====> src HEAD: $(git -C src rev-parse HEAD) for ${COBALT_VERSION}"
           gclient sync --no-history
 
       - name: Restore TizenTube Branding Assets
@@ -462,6 +464,7 @@ jobs:
           path: |
             ~/.cache/ccache
             depot_tools
+            src
           key: build-cobalt-27lts20-${{ inputs.platform }}-${{ inputs.build_type }}-iter${{ inputs.run_iteration }}-${{ github.run_id }}
 
       - name: Inspect Generated APKs
@@ -544,3 +547,4 @@ jobs:
           fi
 
           echo "====> No timeout detected. Halting without auto-resume."
+          exit 1
