@@ -331,6 +331,128 @@ jobs:
           PY
           git diff --stat -- "$CSP_FILE" || true
 
+      - name: Patch Early Userscript Bootstrap (main frame)
+        run: |
+          set -euo pipefail
+          cd src
+          WP_FILE="third_party/blink/renderer/bindings/core/v8/local_window_proxy.cc"
+          if [ ! -f "$WP_FILE" ]; then
+            echo "local_window_proxy.cc not found; skipping early bootstrap."
+            exit 0
+          fi
+          if grep -qF "TizenTube early userscript bootstrap" "$WP_FILE"; then
+            echo "Early userscript bootstrap already present; skipping."
+            exit 0
+          fi
+          python3 - "$WP_FILE" <<'PY'
+          import sys
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          text = path.read_text(encoding="utf-8")
+          anchor = "  InstallConditionalFeatures();\n"
+          idx = text.find(anchor)
+          if idx == -1:
+              print("InstallConditionalFeatures anchor not found; skipping.", file=sys.stderr)
+              sys.exit(0)
+          bootstrap = r"""(function () {
+            try {
+              if (window.top !== window) return;
+              var host = window.location && window.location.hostname;
+              if (host !== 'www.youtube.com' && host !== 'youtube.com' && host !== 'm.youtube.com') return;
+              if (window.__tizentubeEarlyBootstrap) return;
+              window.__tizentubeEarlyBootstrap = 1;
+
+              var J = window.JSON;
+              if (!J || typeof J.parse !== 'function' || typeof J.stringify !== 'function') return;
+              var origParse = J.parse;
+              var origStringify = J.stringify;
+              var queued = [];
+              var MAX_QUEUE = 32;
+
+              var wrapper = function () {
+                var out = origParse.apply(this, arguments);
+                try {
+                  if (J.parse === wrapper && out && typeof out === 'object' && queued.length < MAX_QUEUE) {
+                    queued.push(out);
+                  }
+                } catch (e) {}
+                return out;
+              };
+              J.parse = wrapper;
+
+              var polls = 0;
+              var timer = setInterval(function () {
+                try {
+                  if (J.parse === wrapper) {
+                    if (++polls > 600) {
+                      clearInterval(timer);
+                      queued = [];
+                    }
+                    return;
+                  }
+                  clearInterval(timer);
+                  var q = queued;
+                  queued = [];
+                  var replayed = 0;
+                  for (var i = 0; i < q.length; i++) {
+                    var obj = q[i];
+                    if (!obj || typeof obj !== 'object') continue;
+                    try {
+                      var reparsed = J.parse(origStringify.call(J, obj));
+                      if (reparsed && typeof reparsed === 'object') {
+                        for (var key in reparsed) {
+                          try { obj[key] = reparsed[key]; } catch (e) {}
+                        }
+                        replayed++;
+                      }
+                    } catch (e) {}
+                  }
+                  window.__tizentubeEarlyReplayed = replayed;
+                } catch (e) {
+                  clearInterval(timer);
+                }
+              }, 100);
+            } catch (e) {}
+          })();"""
+          snippet = r"""
+            // TizenTube early userscript bootstrap (main frame only).
+            if (World().IsMainWorld() && GetFrame()->IsMainFrame()) {
+              const SecurityOrigin* tizentube_origin =
+                  GetFrame()->DomWindow()->GetSecurityOrigin();
+              if (tizentube_origin) {
+                const String tizentube_host = tizentube_origin->Host();
+                if (tizentube_origin->Protocol() == String("https") &&
+                    (tizentube_host == String("www.youtube.com") ||
+                     tizentube_host == String("youtube.com") ||
+                     tizentube_host == String("m.youtube.com"))) {
+                  v8::Isolate* tizentube_isolate = GetIsolate();
+                  v8::TryCatch tizentube_try_catch(tizentube_isolate);
+                  v8::Local<v8::String> tizentube_source = V8String(
+                      tizentube_isolate, R"TIZENTUBE(@@BOOTSTRAP@@)TIZENTUBE");
+                  v8::ScriptOrigin tizentube_script_origin(
+                      V8String(tizentube_isolate, "tizentube-early-bootstrap.js"), 0, 0);
+                  v8::ScriptCompiler::Source tizentube_script_source(
+                      tizentube_source, tizentube_script_origin);
+                  v8::Local<v8::Script> tizentube_script;
+                  if (v8::ScriptCompiler::Compile(
+                          context, &tizentube_script_source,
+                          v8::ScriptCompiler::kNoCompileOptions,
+                          v8::ScriptCompiler::kNoCacheNoReason)
+                          .ToLocal(&tizentube_script)) {
+                    std::ignore = tizentube_script->Run(context);
+                  }
+                }
+              }
+            }
+          """
+          snippet = snippet.replace("@@BOOTSTRAP@@", bootstrap)
+          path.write_text(text[:idx + len(anchor)] + snippet + text[idx + len(anchor):],
+                          encoding="utf-8")
+          print(f"====> Installed early userscript bootstrap in {path}")
+
+          PY
+          git diff --stat -- "$WP_FILE" || true
+
       - name: Patch Document Load Event Userscript Injection
         run: |
           set -euo pipefail
