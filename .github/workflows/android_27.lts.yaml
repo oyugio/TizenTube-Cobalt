@@ -58,7 +58,9 @@ jobs:
   build:
     name: Build 27.lts.22 - ${{ inputs.platform }} (${{ inputs.build_type }}) [Iter ${{ inputs.run_iteration }}]
     runs-on: ${{ inputs.runner_label }}
-    timeout-minutes: ${{ inputs.timeout_minutes }}
+    # `timeout-minutes` requires a number; dispatch inputs arrive as strings,
+    # so cast explicitly (raw ${{ inputs.timeout_minutes }} fails validation).
+    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
     container:
       image: ubuntu:22.04
       options: --privileged
