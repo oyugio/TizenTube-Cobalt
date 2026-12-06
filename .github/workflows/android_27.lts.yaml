@@ -29,6 +29,21 @@ on:
         description: 'Iteration count (internal guard against infinite loops, max 5)'
         required: false
         default: '1'
+      lean_build:
+        description: 'Lean build: disable V8 WebAssembly to cut compile time (may affect some YouTube features)'
+        required: false
+        default: false
+        type: boolean
+      runner_label:
+        description: 'Runner label. Use ubuntu-22.04 (hosted) or your self-hosted label (e.g. cobalt-builder).'
+        required: false
+        default: 'ubuntu-22.04'
+        type: string
+      timeout_minutes:
+        description: 'Job timeout in minutes. Hosted runners cap at 360; self-hosted can use 720+ to finish a cold build in one job.'
+        required: false
+        default: 360
+        type: number
 
 env:
   COBALT_VERSION: '27.lts.22'
@@ -42,8 +57,8 @@ permissions:
 jobs:
   build:
     name: Build 27.lts.22 - ${{ inputs.platform }} (${{ inputs.build_type }}) [Iter ${{ inputs.run_iteration }}]
-    runs-on: ubuntu-22.04
-    timeout-minutes: 360
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
     container:
       image: ubuntu:22.04
       options: --privileged
@@ -602,7 +617,16 @@ jobs:
 
           # --- GN config ---
           echo "====> Generating GN config for Cobalt ${COBALT_VERSION}..."
-          python3 cobalt/build/gn.py -p ${{ inputs.platform }} -c ${{ inputs.build_type }} --no-rbe
+          # On continuation iterations the header-dependency check has already
+          # passed for this exact source tree in iteration 1, so skip the
+          # expensive `gn gen --check` gate and go straight to generation.
+          RUN_ITER="${{ inputs.run_iteration }}"; RUN_ITER="${RUN_ITER:-1}"
+          GN_EXTRA_ARGS=""
+          if [ "${RUN_ITER}" -gt 1 ] 2>/dev/null; then
+            GN_EXTRA_ARGS="--no-check"
+            echo "====> Continuation iteration ${RUN_ITER}: skipping gn header-dependency check."
+          fi
+          python3 cobalt/build/gn.py -p ${{ inputs.platform }} -c ${{ inputs.build_type }} --no-rbe ${GN_EXTRA_ARGS}
 
           if [ "${{ inputs.fast_build }}" = "true" ]; then
             echo "====> Fast build: symbol_level=0, blink_symbol_level=0, use_thin_lto=false, treat_warnings_as_errors=false"
@@ -616,6 +640,16 @@ jobs:
             grep -q 'treat_warnings_as_errors' ${OUT_DIR}/args.gn \
               && sed -i -E 's/treat_warnings_as_errors = (true|false)/treat_warnings_as_errors = false/g' ${OUT_DIR}/args.gn \
               || echo 'treat_warnings_as_errors = false' >> ${OUT_DIR}/args.gn
+          fi
+
+          # Optional lean build: V8 WebAssembly is a large compile-time sink and
+          # is not required for the YouTube TV (Cobalt) experience. Opt-in only
+          # because it can affect rare WASM-based page features.
+          if [ "${{ inputs.lean_build }}" = "true" ]; then
+            echo "====> Lean build: disabling V8 WebAssembly (v8_enable_webassembly=false)"
+            grep -q 'v8_enable_webassembly' ${OUT_DIR}/args.gn \
+              && sed -i -E 's/v8_enable_webassembly = (true|false)/v8_enable_webassembly = false/g' ${OUT_DIR}/args.gn \
+              || echo 'v8_enable_webassembly = false' >> ${OUT_DIR}/args.gn
           fi
 
           sed -i '/cc_wrapper/d' ${OUT_DIR}/args.gn
@@ -680,6 +714,12 @@ jobs:
           done
           echo "NINJA_EXIT_CODE=${NINJA_EXIT}" >> $GITHUB_ENV
           echo "NINJA_RESUMABLE=${NINJA_RESUMABLE}" >> $GITHUB_ENV
+          # Diagnostic: build-tree footprint informs whether a cross-iteration
+          # out/ cache (10 GB repo cache budget) is viable.
+          echo "====> Build tree disk usage:"
+          du -sh ${OUT_DIR} 2>/dev/null || true
+          du -sh ${OUT_DIR}/obj ${OUT_DIR}/gen 2>/dev/null || true
+          df -h . 2>/dev/null | tail -1 || true
           CCACHE_STATS=$(ccache -s 2>/dev/null || true)
           echo "$CCACHE_STATS"
           CCACHE_HITS=$(echo "$CCACHE_STATS" | awk '/Hits:/ {gsub(",", ""); print $2; exit}')
@@ -909,6 +949,9 @@ jobs:
               -f platform="${{ inputs.platform }}" \
               -f build_type="${{ inputs.build_type }}" \
               -f fast_build="${{ inputs.fast_build }}" \
+              -f lean_build="${{ inputs.lean_build }}" \
+              -f runner_label="${{ inputs.runner_label }}" \
+              -f timeout_minutes="${{ inputs.timeout_minutes }}" \
               -f run_iteration="${NEXT}" \
               --ref "${{ github.ref_name }}"
             exit 0
