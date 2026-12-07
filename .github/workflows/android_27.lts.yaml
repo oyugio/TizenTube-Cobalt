@@ -827,12 +827,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # GitHub enforces a 10 GB total cache budget per repository. Keep a
-          # margin and protect continuation caches that may still be needed:
-          # the current key, the newest cache of every platform/build_type
-          # combo, and anything younger than 12 h. The newest-per-combo rule
-          # covers continuations queued by concurrency; the 12 h window covers
-          # long runner queues. If all remaining caches are protected, pruning
-          # stops and we log a warning rather than evicting a resumable cache.
+          # margin and only evict caches that can no longer be restored: the
+          # current key and the newest cache of every platform/build_type combo
+          # are protected, because `restore-keys` always selects the newest
+          # match. Older duplicates of a combo are dead weight. If everything
+          # left is protected, stop and warn rather than evicting a resumable
+          # cache; GitHub's own LRU then decides at the next save.
           set -uo pipefail
           if [ "${{ steps.cache-save.outcome }}" != "success" ]; then
             echo "====> Cache save outcome was '${{ steps.cache-save.outcome }}'; skipping prune to preserve existing caches."
@@ -849,19 +849,22 @@ jobs:
             rm -f "$CACHE_LIST" "$NEWEST_FILE"
             exit 0
           fi
-          total=$(awk -F '\t' '{s += $3} END {print s + 0}' "$CACHE_LIST")
+          # `print s` would switch to scientific notation past ~1e6 and bash's
+          # `[ -gt ]` then aborts with "integer expression expected", which used
+          # to turn this whole step into a silent no-op. Force an integer.
+          total=$(awk -F '\t' '{s += $3} END {printf "%.0f\n", s}' "$CACHE_LIST")
           echo "====> Total cache usage before prune: ${total} bytes"
+          # Newest first, then keep the first entry seen per combo.
           sort -t $'\t' -k4,4 -o "$CACHE_LIST" "$CACHE_LIST"
           awk -F '\t' '{combo=$2; sub(/-iter[0-9]+-[0-9]+$/, "", combo); newest[combo]=$1} END {for (c in newest) print newest[c]}' \
             "$CACHE_LIST" > "$NEWEST_FILE"
-          CUTOFF="$(date -u -d '12 hours ago' +%Y-%m-%dT%H:%M:%SZ)"
           FAILED=0
           while [ "$total" -gt "$LIMIT_BYTES" ]; do
-            victim=$(awk -F '\t' -v cur="$CURRENT_KEY" -v cutoff="$CUTOFF" -v newest_file="$NEWEST_FILE" '
+            victim=$(awk -F '\t' -v cur="$CURRENT_KEY" -v newest_file="$NEWEST_FILE" '
               BEGIN { while ((getline line < newest_file) > 0) newest[line] = 1 }
-              $2 != cur && $4 < cutoff && !($1 in newest) {print; exit}' "$CACHE_LIST")
+              $2 != cur && !($1 in newest) {print; exit}' "$CACHE_LIST")
             if [ -z "$victim" ]; then
-              echo "::warning::Cache budget is above limit, but all remaining caches are protected (newest per combo or <12h)."
+              echo "::warning::Cache budget is above limit, but all remaining caches are the current key or the newest per combo."
               break
             fi
             id=$(printf '%s\n' "$victim" | cut -f1)
