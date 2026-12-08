@@ -461,21 +461,6 @@ jobs:
             git diff --stat -- "$TARGET_FILE" || true
           done
 
-      - name: Generate Android Debug Keystore
-        run: |
-          set -euo pipefail
-          OUT_DIR="out/${{ inputs.platform }}_${{ inputs.build_type }}"
-          mkdir -p ~/.android
-          keytool -genkey -keystore ~/.android/debug.keystore \
-            -storepass android -alias androiddebugkey -keypass android \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "C=US, O=Android, CN=Android Debug"
-          for d in "$HOME" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.." "$GITHUB_WORKSPACE/../.." \
-                   "$GITHUB_WORKSPACE/src" "$GITHUB_WORKSPACE/src/out" "$GITHUB_WORKSPACE/src/$OUT_DIR"; do
-            mkdir -p "$d/.android" 2>/dev/null || true
-            cp ~/.android/debug.keystore "$d/.android/debug.keystore" 2>/dev/null || true
-          done
-
       - name: Generate GN Build Files & Compile Cobalt APK
         run: |
           set -euo pipefail
@@ -775,23 +760,110 @@ jobs:
           if [ "$APK_COUNT" -gt 0 ]; then
             echo "HAS_APK=true"  >> $GITHUB_ENV
             echo "APK_FILE=$APK_FILE" >> $GITHUB_ENV
-            APK_SIZE=$(stat -c%s "$APK_FILE")
-            APK_SHA256=$(sha256sum "$APK_FILE" | awk '{print $1}')
-            {
-              echo "### APK"
-              echo ""
-              echo "| Field | Value |"
-              echo "|---|---|"
-              echo "| File | \`$APK_FILE\` |"
-              echo "| Size | ${APK_SIZE} bytes |"
-              echo "| SHA-256 | \`${APK_SHA256}\` |"
-            } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "HAS_APK=false" >> $GITHUB_ENV
           fi
 
-      - name: Upload Cobalt APK Artifact
+      # Optional custom signing. Configure these repository secrets to sign with
+      # your own key:
+      #   ANDROID_KEYSTORE_BASE64    base64 of the .jks/.keystore file
+      #   ANDROID_KEYSTORE_PASSWORD  keystore password
+      #   ANDROID_KEY_ALIAS          key alias
+      #   ANDROID_KEY_PASSWORD       key password (defaults to the keystore password)
+      # When ANDROID_KEYSTORE_BASE64 is unset, the built-in Chromium debug
+      # signature is kept so forks/PR builds keep working.
+      - name: Sign or Verify Final APK
         if: always() && env.HAS_APK == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          APK_FILE="${APK_FILE:?APK_FILE is not set}"
+          BUILD_TOOLS_DIR="$(ls -d src/third_party/android_sdk/public/build-tools/* 2>/dev/null | sort -V | tail -n1 || true)"
+          APKSIGNER_JAR="${BUILD_TOOLS_DIR}/lib/apksigner.jar"
+          ZIPALIGN_BIN="${BUILD_TOOLS_DIR}/zipalign"
+          if [ ! -f "$APKSIGNER_JAR" ]; then
+            echo "::error::apksigner.jar not found under src/third_party/android_sdk/public/build-tools"
+            exit 1
+          fi
+
+          SIGNED_WITH="built-in Chromium debug key"
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            : "${KS_PASS:?ANDROID_KEYSTORE_PASSWORD secret is required when ANDROID_KEYSTORE_BASE64 is set}"
+            : "${KEY_ALIAS:?ANDROID_KEY_ALIAS secret is required when ANDROID_KEYSTORE_BASE64 is set}"
+            export KEY_PASS="${KEY_PASS:-$KS_PASS}"
+
+            WORK_DIR="$(mktemp -d)"
+            trap 'rm -rf "$WORK_DIR"' EXIT
+            umask 077
+
+            KEYSTORE="$WORK_DIR/custom.keystore"
+            if ! printf '%s' "$KEYSTORE_B64" | base64 -d > "$KEYSTORE"; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 is not valid base64"
+              exit 1
+            fi
+            if ! KEYTOOL_OUT="$(keytool -list -keystore "$KEYSTORE" -storepass:env KS_PASS 2>&1)"; then
+              printf '%s\n' "$KEYTOOL_OUT"
+              echo "::error::Cannot open the custom keystore. Check ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD."
+              exit 1
+            fi
+
+            ALIGNED="$WORK_DIR/Cobalt-aligned.apk"
+            SIGNED="$WORK_DIR/Cobalt-signed.apk"
+            if [ -x "$ZIPALIGN_BIN" ]; then
+              "$ZIPALIGN_BIN" -p -f 4 "$APK_FILE" "$ALIGNED"
+            else
+              cp "$APK_FILE" "$ALIGNED"
+            fi
+
+            java -jar "$APKSIGNER_JAR" sign \
+              --ks "$KEYSTORE" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:KS_PASS \
+              --key-pass env:KEY_PASS \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "$SIGNED" "$ALIGNED"
+
+            cp "$SIGNED" "$APK_FILE"
+            SIGNED_WITH="custom keystore (${KEY_ALIAS})"
+            echo "====> Re-signed $APK_FILE with the custom keystore"
+          else
+            echo "::notice::ANDROID_KEYSTORE_BASE64 is not configured; keeping the built-in Chromium debug signature."
+          fi
+
+          if ! VERIFY_OUT="$(java -jar "$APKSIGNER_JAR" verify --verbose --print-certs "$APK_FILE" 2>&1)"; then
+            printf '%s\n' "$VERIFY_OUT"
+            echo "::error::APK signature verification failed"
+            exit 1
+          fi
+          printf '%s\n' "$VERIFY_OUT"
+          CERT_DN="$(printf '%s\n' "$VERIFY_OUT" | sed -n 's/^Signer #1 certificate DN: //p' | head -n1)"
+          CERT_SHA256="$(printf '%s\n' "$VERIFY_OUT" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n1)"
+          APK_SIZE="$(stat -c%s "$APK_FILE")"
+          APK_SHA256="$(sha256sum "$APK_FILE" | awk '{print $1}')"
+          {
+            echo "### Final APK"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| File | \`$APK_FILE\` |"
+            echo "| Size | ${APK_SIZE} bytes |"
+            echo "| SHA-256 | \`${APK_SHA256}\` |"
+            echo "| Signed with | ${SIGNED_WITH} |"
+            echo "| Certificate DN | \`${CERT_DN}\` |"
+            echo "| Certificate SHA-256 | \`${CERT_SHA256}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "SIGNED_OK=true" >> "$GITHUB_ENV"
+
+      - name: Upload Cobalt APK Artifact
+        if: always() && env.HAS_APK == 'true' && env.SIGNED_OK == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: cobalt-${{ env.COBALT_VERSION }}-${{ inputs.platform }}-${{ inputs.build_type }}-apk
@@ -799,7 +871,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Create or Update GitHub Release
-        if: always() && env.HAS_APK == 'true'
+        if: always() && env.HAS_APK == 'true' && env.SIGNED_OK == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
