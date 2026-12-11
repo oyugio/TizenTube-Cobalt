@@ -58,8 +58,6 @@ jobs:
   build:
     name: Build 27.lts.30 - ${{ inputs.platform }} (${{ inputs.build_type }}) [Iter ${{ inputs.run_iteration }}]
     runs-on: ${{ inputs.runner_label }}
-    # `timeout-minutes` requires a number; dispatch inputs arrive as strings,
-    # so cast explicitly (raw ${{ inputs.timeout_minutes }} fails validation).
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
     container:
       image: ubuntu:22.04
@@ -115,10 +113,6 @@ jobs:
 
       - name: Restore Compiler & Build Cache
         id: cache-restore
-        # Only ccache + depot_tools are cached. A synced Cobalt checkout plus
-        # out/ is larger than GitHub's 10 GB repository cache budget, so src/
-        # is intentionally left out; ccache plus the retry/resume logic below
-        # still gives incremental builds across iterations.
         continue-on-error: true
         uses: actions/cache/restore@v4
         with:
@@ -182,9 +176,6 @@ jobs:
         run: |
           set -euo pipefail
           cd src
-          # Only these two assets are consumed as-is. The mipmap ic_app.png
-          # files are regenerated from the source icon below, so downloading
-          # them first is wasted API calls and bandwidth.
           ASSETS=(
             branding/tizentube-icon.png
             cobalt/shell/android/java/res/drawable-xhdpi/app_banner.png
@@ -220,32 +211,32 @@ jobs:
 
           source = Path("branding/tizentube-icon.png")
           if not source.is_file() or source.stat().st_size == 0:
-              raise SystemExit("ERROR: missing TizenTube source icon: branding/tizentube-icon.png")
+            raise SystemExit("ERROR: missing TizenTube source icon: branding/tizentube-icon.png")
 
           root = Path("cobalt/shell/android/java/res")
           sizes = {
-              "mipmap-mdpi": 48,
-              "mipmap-hdpi": 72,
-              "mipmap-xhdpi": 96,
-              "mipmap-xxhdpi": 144,
-              "mipmap-xxxhdpi": 192,
+            "mipmap-mdpi": 48,
+            "mipmap-hdpi": 72,
+            "mipmap-xhdpi": 96,
+            "mipmap-xxhdpi": 144,
+            "mipmap-xxxhdpi": 192,
           }
           with Image.open(source) as img:
-              icon = img.convert("RGBA")
+            icon = img.convert("RGBA")
           if icon.width < 192 or icon.height < 192:
-              raise SystemExit(f"ERROR: source icon too small: {icon.size}")
+            raise SystemExit(f"ERROR: source icon too small: {icon.size}")
           print(f"====> TizenTube icon source: {source} {icon.size[0]}x{icon.size[1]} "
                 f"sha256={hashlib.sha256(source.read_bytes()).hexdigest()}")
 
           for d, size in sizes.items():
-              p = root / d / "ic_app.png"
-              p.parent.mkdir(parents=True, exist_ok=True)
-              icon.resize((size, size), Image.LANCZOS).save(p, "PNG", optimize=True)
-              with Image.open(p) as check:
-                  if check.size != (size, size):
-                      raise SystemExit(f"ERROR: bad generated size for {p}: {check.size}")
-              print(f"====> Generated {p}: {size}x{size} "
-                    f"sha256={hashlib.sha256(p.read_bytes()).hexdigest()}")
+            p = root / d / "ic_app.png"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            icon.resize((size, size), Image.LANCZOS).save(p, "PNG", optimize=True)
+            with Image.open(p) as check:
+              if check.size != (size, size):
+                raise SystemExit(f"ERROR: bad generated size for {p}: {check.size}")
+            print(f"====> Generated {p}: {size}x{size} "
+                  f"sha256={hashlib.sha256(p.read_bytes()).hexdigest()}")
           PY
 
       - name: Patch Cobalt Shell Resource List
@@ -469,16 +460,8 @@ jobs:
           OUT_DIR="out/${{ inputs.platform }}_${{ inputs.build_type }}"
 
           # --- ccache setup ---
-          # Deliberately capped at 4G: the repo has a 10 GB cache budget shared
-          # by up to 6 combos, so a 9G cap would evict itself between
-          # iterations. The step summary reports size/max and hit rate so this
-          # can be tuned from real run data.
           export CCACHE_DIR=~/.cache/ccache
           export CCACHE_MAXSIZE=4G CCACHE_COMPRESS=true CCACHE_COMPRESSLEVEL=1
-          # Hashing the whole clang binary on every ccache invocation is
-          # measurable overhead. Chromium's toolchain ships a revision file
-          # that stays stable across iterations but changes when the toolchain
-          # does, so prefer it (fallback: full content hash).
           CLANG_REV_FILE="$PWD/third_party/llvm-build/Release+Asserts/cr_build_revision"
           if [ -s "$CLANG_REV_FILE" ]; then
             CCACHE_COMPILERCHECK="string:$(cat "$CLANG_REV_FILE")"
@@ -490,23 +473,16 @@ jobs:
           export CCACHE_COMPILERCHECK CCACHE_BASEDIR=$PWD
           export CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,file_macro
           export CCACHE_NOHASHDIR=true CCACHE_NOCPP2=true CCACHE_DIRECT=true
-          # Reset stats after the restore so the summary reflects this run only.
           ccache -M 4G && ccache -z && ccache -s
 
           # --- GN config ---
           echo "====> Generating GN config for Cobalt ${COBALT_VERSION}..."
-          # On continuation iterations the header-dependency check has already
-          # passed for this exact source tree in iteration 1, so skip the
-          # expensive `gn gen --check` gate and go straight to generation.
           RUN_ITER="${{ inputs.run_iteration }}"; RUN_ITER="${RUN_ITER:-1}"
           GN_EXTRA_ARGS=""
           if [ "${RUN_ITER}" -gt 1 ] 2>/dev/null; then
             GN_EXTRA_ARGS="--no-check"
             echo "====> Continuation iteration ${RUN_ITER}: skipping gn header-dependency check."
           elif [ "${{ inputs.fast_build }}" = "true" ]; then
-            # The header-dependency check is a correctness gate, not a build
-            # input. Fast builds skip it to save a few minutes; any missing
-            # dependency then shows up as a normal compile error.
             GN_EXTRA_ARGS="--no-check"
             echo "====> Fast build: skipping gn header-dependency check."
           fi
@@ -524,30 +500,18 @@ jobs:
             grep -q 'treat_warnings_as_errors' ${OUT_DIR}/args.gn \
               && sed -i -E 's/treat_warnings_as_errors = (true|false)/treat_warnings_as_errors = false/g' ${OUT_DIR}/args.gn \
               || echo 'treat_warnings_as_errors = false' >> ${OUT_DIR}/args.gn
-            # Generated bindings are clang-formatted at build time. Formatting
-            # has zero runtime effect, so skipping it is a free speed win. Only
-            # touched when the generated args.gn already declares it.
             if grep -q 'blink_enable_generated_code_formatting' "${OUT_DIR}/args.gn"; then
               sed -i -E 's/blink_enable_generated_code_formatting = (true|false)/blink_enable_generated_code_formatting = false/g' "${OUT_DIR}/args.gn"
               echo "====> fast_build: blink_enable_generated_code_formatting = false"
             fi
-            # Deliberately NOT touched here: dcheck_always_on, PGO, CFI,
-            # iterator debugging and sanitizers. Those change runtime behavior
-            # or diagnostics, and this workflow is meant to stay feature-complete.
           fi
 
-          # Optional lean build: V8 WebAssembly is a large compile-time sink and
-          # is not required for the YouTube TV (Cobalt) experience. Opt-in only
-          # because it can affect rare WASM-based page features.
           if [ "${{ inputs.lean_build }}" = "true" ]; then
             echo "====> Lean build: disabling V8 WebAssembly (v8_enable_webassembly=false)"
             grep -q 'v8_enable_webassembly' ${OUT_DIR}/args.gn \
               && sed -i -E 's/v8_enable_webassembly = (true|false)/v8_enable_webassembly = false/g' ${OUT_DIR}/args.gn \
               || echo 'v8_enable_webassembly = false' >> ${OUT_DIR}/args.gn
           else
-            # Full-feature build: pin WebAssembly on explicitly so no
-            # build_type default or inherited args can silently drop it.
-            # This is what YouTube feature parity depends on.
             grep -q 'v8_enable_webassembly' ${OUT_DIR}/args.gn \
               && sed -i -E 's/v8_enable_webassembly = (true|false)/v8_enable_webassembly = true/g' ${OUT_DIR}/args.gn \
               || echo 'v8_enable_webassembly = true' >> ${OUT_DIR}/args.gn
@@ -557,10 +521,6 @@ jobs:
           sed -i '/cc_wrapper/d' ${OUT_DIR}/args.gn
           echo 'cc_wrapper = "ccache"' >> ${OUT_DIR}/args.gn
 
-          # gn.py may have run `gn gen --check` above (fast builds skip it).
-          # This second generation is not redundant: the args.gn edits made
-          # after gn.py (fast_build knobs and cc_wrapper) only take effect on a
-          # new `gn gen`.
           echo "====> Re-running gn gen..."
           retry 3 5 gn gen ${OUT_DIR}
 
@@ -590,11 +550,6 @@ jobs:
             set -e
             if [ "$NINJA_EXIT" -eq 0 ] || [ "$NINJA_EXIT" -eq 124 ]; then break; fi
 
-            # Only genuine toolchain/resource failures are resumable. A normal
-            # compile error (exit 1 without one of these signatures) must fail
-            # the job instead of burning more 5h iterations. Inspect only this
-            # attempt's output so an earlier transient failure can't mask a
-            # later deterministic compile error.
             TRANSIENT=false
             case "$NINJA_EXIT" in
               137|143) TRANSIENT=true ;;
@@ -615,8 +570,6 @@ jobs:
           done
           echo "NINJA_EXIT_CODE=${NINJA_EXIT}" >> $GITHUB_ENV
           echo "NINJA_RESUMABLE=${NINJA_RESUMABLE}" >> $GITHUB_ENV
-          # Diagnostic: build-tree footprint informs whether a cross-iteration
-          # out/ cache (10 GB repo cache budget) is viable.
           echo "====> Build tree disk usage:"
           du -sh ${OUT_DIR} 2>/dev/null || true
           du -sh ${OUT_DIR}/obj ${OUT_DIR}/gen 2>/dev/null || true
@@ -689,13 +642,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # GitHub enforces a 10 GB total cache budget per repository. Keep a
-          # margin and only evict caches that can no longer be restored: the
-          # current key and the newest cache of every platform/build_type combo
-          # are protected, because `restore-keys` always selects the newest
-          # match. Older duplicates of a combo are dead weight. If everything
-          # left is protected, stop and warn rather than evicting a resumable
-          # cache; GitHub's own LRU then decides at the next save.
           set -uo pipefail
           if [ "${{ steps.cache-save.outcome }}" != "success" ]; then
             echo "====> Cache save outcome was '${{ steps.cache-save.outcome }}'; skipping prune to preserve existing caches."
@@ -712,12 +658,8 @@ jobs:
             rm -f "$CACHE_LIST" "$NEWEST_FILE"
             exit 0
           fi
-          # `print s` would switch to scientific notation past ~1e6 and bash's
-          # `[ -gt ]` then aborts with "integer expression expected", which used
-          # to turn this whole step into a silent no-op. Force an integer.
           total=$(awk -F '\t' '{s += $3} END {printf "%.0f\n", s}' "$CACHE_LIST")
           echo "====> Total cache usage before prune: ${total} bytes"
-          # Newest first, then keep the first entry seen per combo.
           sort -t $'\t' -k4,4 -o "$CACHE_LIST" "$CACHE_LIST"
           awk -F '\t' '{combo=$2; sub(/-iter[0-9]+-[0-9]+$/, "", combo); newest[combo]=$1} END {for (c in newest) print newest[c]}' \
             "$CACHE_LIST" > "$NEWEST_FILE"
@@ -764,14 +706,6 @@ jobs:
             echo "HAS_APK=false" >> $GITHUB_ENV
           fi
 
-      # Optional custom signing. Configure these repository secrets to sign with
-      # your own key:
-      #   ANDROID_KEYSTORE_BASE64    base64 of the .jks/.keystore file
-      #   ANDROID_KEYSTORE_PASSWORD  keystore password
-      #   ANDROID_KEY_ALIAS          key alias
-      #   ANDROID_KEY_PASSWORD       key password (defaults to the keystore password)
-      # When ANDROID_KEYSTORE_BASE64 is unset, the built-in Chromium debug
-      # signature is kept so forks/PR builds keep working.
       - name: Sign or Verify Final APK
         if: always() && env.HAS_APK == 'true'
         env:
