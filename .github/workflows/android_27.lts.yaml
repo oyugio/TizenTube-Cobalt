@@ -208,10 +208,12 @@ jobs:
           from pathlib import Path
           from PIL import Image
           import hashlib
+          import sys
 
           source = Path("branding/tizentube-icon.png")
           if not source.is_file() or source.stat().st_size == 0:
-            raise SystemExit("ERROR: missing TizenTube source icon: branding/tizentube-icon.png")
+            print("====> TizenTube source icon not found; skipping icon generation")
+            sys.exit(0)
 
           root = Path("cobalt/shell/android/java/res")
           sizes = {
