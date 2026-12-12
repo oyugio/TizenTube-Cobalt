@@ -204,12 +204,22 @@ jobs:
           rm -rf "$RESULT_DIR"
           echo "====> Restored ${RESTORED} TizenTube branding asset(s) from ${{ github.sha }}"
 
+          # Generate placeholder assets if missing (required by BUILD.gn)
           python3 - <<'PY'
           from pathlib import Path
           from PIL import Image
           import hashlib
           import sys
 
+          # Generate app_banner.png placeholder if missing
+          banner_path = Path("cobalt/shell/android/java/res/drawable-xhdpi/app_banner.png")
+          if not banner_path.is_file() or banner_path.stat().st_size == 0:
+            banner_path.parent.mkdir(parents=True, exist_ok=True)
+            img = Image.new("RGBA", (320, 180), (0, 0, 0, 0))  # transparent placeholder
+            img.save(banner_path, "PNG")
+            print(f"====> Generated placeholder {banner_path}")
+
+          # Generate mipmap icons from source icon if available
           source = Path("branding/tizentube-icon.png")
           if not source.is_file() or source.stat().st_size == 0:
             print("====> TizenTube source icon not found; skipping icon generation")
