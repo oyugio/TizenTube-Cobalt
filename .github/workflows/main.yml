@@ -73,6 +73,32 @@ jobs:
       - name: Record Start Time
         run: echo "START_TIME=$(date +%s)" >> "$GITHUB_ENV"
 
+      # 🧠 EKSTRA: Disk alanı temizliği (Cobalt derlemesi çok yer kaplar)
+      - name: Free Disk Space (Aggressive)
+        run: |
+          echo "Before cleanup:"
+          df -h /
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf "/usr/local/share/boost"
+          sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/share/swift
+          sudo rm -rf /usr/local/.ghcup
+          sudo apt-get clean
+          echo "After cleanup:"
+          df -h /
+
+      # 🧠 EKSTRA: 12GB Swap (OOM hatalarını engeller)
+      - name: Setup Swap Space (12GB)
+        run: |
+          sudo fallocate -l 12G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          echo "====> Swap space activated:"
+          free -h
+
       - name: Install System Dependencies, 32-bit Arch & ccache
         run: |
           set -euo pipefail
